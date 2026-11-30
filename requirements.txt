@@ -4,4 +4,3 @@ numpy
 scipy
 plotly
 fyers-apiv3
-streamlit-lightweight-charts

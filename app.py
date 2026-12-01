@@ -4,12 +4,11 @@ import numpy as np
 from scipy.stats import norm
 import plotly.graph_objects as go
 import time
-import math
-import requests
-from datetime import datetime, date
+from datetime import datetime
 import json
 import os
 from fyers_apiv3 import fyersModel
+from streamlit_lightweight_charts import renderLightweightCharts
 
 # ==============================================================================
 # 0. PAGE CONFIGURATION & SESSION STATE INITIALIZATION
@@ -17,7 +16,6 @@ from fyers_apiv3 import fyersModel
 st.set_page_config(page_title="Nifty Institutional Options Desk", layout="wide", initial_sidebar_state="expanded")
 st.title("🎯 Nifty Institutional Desk: IV Skew, Live GEX & OI Radar (FYERS)")
 
-# --- Session States for OI Dashboard ---
 if 'morning_anchor' not in st.session_state:
     st.session_state.morning_anchor = None
     if os.path.exists("anchor_data.csv") and os.path.exists("anchor_date.txt"):
@@ -62,7 +60,7 @@ def save_persisted_state(morning_skew, prev_skew):
 
 
 # ==============================================================================
-# 2. DATA FETCHERS (IV SURFACE + GEX FETCHER & OI RADAR FETCHER)
+# 2. DATA FETCHERS (IV, GEX, OI, & CANDLES)
 # ==============================================================================
 @st.cache_data(ttl=60)
 def fetch_fyers_iv_surface(client_id, access_token, symbol="NSE:NIFTY50-INDEX", strikecount=50):
@@ -165,6 +163,22 @@ def fetch_fyers_oc(client_id, access_token):
         st.error(f"Fyers Option Chain Error: {e}")
         return None
 
+@st.cache_data(ttl=60)
+def fetch_nifty_intraday_candles(client_id, access_token, symbol="NSE:NIFTY50-INDEX"):
+    fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    req_data = {"symbol": symbol, "resolution": "1", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "0"}
+    try:
+        resp = fyers.history(data=req_data)
+        if resp.get('s') == 'ok' and 'candles' in resp:
+            df = pd.DataFrame(resp['candles'], columns=['time', 'open', 'high', 'low', 'close', 'volume'])
+            # Convert Fyers UTC epoch to IST
+            df['time'] = df['time'] + 19800 
+            return df[['time', 'open', 'high', 'low', 'close']]
+    except Exception as e:
+        st.error(f"Candle Fetch Error: {e}")
+    return pd.DataFrame()
+
 
 # ==============================================================================
 # 3. IV SKEW & HUD METRICS FUNCTIONS
@@ -227,7 +241,7 @@ def display_iv_metrics(df, spot):
 
 
 # ==============================================================================
-# 4. LIVE DEALER GEX ENGINE & CHART (UPDATED NET GEX WALLS)
+# 4. LIVE DEALER GEX ENGINE & CHART
 # ==============================================================================
 def bs_gamma(S, K, T, r, sigma_pct):
     T_safe = np.maximum(T, 1 / (365.0 * 24.0))
@@ -298,10 +312,8 @@ def display_gex_dashboard(gex_df, spot):
         st.warning("No strikes within +/- 800 points of Spot.")
         return
 
-    # UPDATED TRUE WALL LOGIC (Highest Positive & Lowest Negative NET GEX)
     max_pos_row = strike_gex.loc[strike_gex['net_gex'].idxmax()]
     min_neg_row = strike_gex.loc[strike_gex['net_gex'].idxmin()]
-    
     call_wall = int(max_pos_row['Strike']) if max_pos_row['net_gex'] > 0 else None
     put_wall = int(min_neg_row['Strike']) if min_neg_row['net_gex'] < 0 else None
     total_net_gex = strike_gex['net_gex'].sum()
@@ -334,49 +346,8 @@ def display_gex_dashboard(gex_df, spot):
 
 
 # ==============================================================================
-# 5. HISTORICAL BACKTEST ENGINE (CAVEAT-SAFE)
+# 5. SIDEBAR: UNIFIED AUTHENTICATION & CONTROLS
 # ==============================================================================
-def safe_bs_gamma(S, K, T_years, r=0.07, iv_pct=None, raw_gamma=None):
-    if raw_gamma is not None:
-        try:
-            g_val = float(raw_gamma)
-            if not math.isnan(g_val) and g_val > 0: return g_val
-        except: pass
-    try:
-        S_f, K_f = float(S), float(K)
-        if S_f <= 0 or K_f <= 0: return 0.0
-    except: return 0.0
-
-    T_safe = max(float(T_years), 1.0 / (365.0 * 24.0))
-    sigma = 0.13
-    if iv_pct is not None:
-        try:
-            iv_f = float(iv_pct)
-            if not math.isnan(iv_f) and 0.5 < iv_f <= 150.0: sigma = iv_f / 100.0
-        except: pass
-
-    d1 = (math.log(S_f / K_f) + (r + 0.5 * sigma * sigma) * T_safe) / (sigma * math.sqrt(T_safe))
-    pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-    return pdf_d1 / (S_f * sigma * math.sqrt(T_safe))
-
-class FyersHistoricalGEXEngine:
-    BASE_URL = "https://api-t1.fyers.in/data"
-    def __init__(self, client_id, access_token):
-        self.client_id = client_id
-        self.access_token = access_token
-        self.auth_header = {"Authorization": f"{client_id}:{access_token}"}
-        self.fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
-
-    def get_expired_expiry_dates(self, underlying="NSE:NIFTY50-INDEX"):
-        url = f"{self.BASE_URL}/history/fno/expired/expiry-dates"
-        resp = requests.get(url, headers=self.auth_header, params={"symbol": underlying}, timeout=10)
-        return resp.json().get("data", {}).get("expiryData", [])
-
-
-# ==============================================================================
-# 6. SIDEBAR: UNIFIED AUTHENTICATION & CONTROLS
-# ==============================================================================
-# --- PERSONAL USE LOCK ---
 app_pass = st.secrets.get("APP_PASSWORD", "")
 if app_pass:
     st.sidebar.header("🔒 Secure Access")
@@ -390,7 +361,8 @@ client_id = st.secrets.get("FYERS_CLIENT_ID", "")
 secret_key = st.secrets.get("FYERS_SECRET_KEY", "")
 redirect_uri = "https://nifty-iv-surface-vdfuj8nv2kpgxfkwvk7unh.streamlit.app"
 
-if "access_token" not in st.session_state: st.session_state.access_token = st.secrets.get("FYERS_ACCESS_TOKEN", "")
+if "access_token" not in st.session_state: 
+    st.session_state.access_token = st.secrets.get("FYERS_ACCESS_TOKEN", "")
 
 if client_id and secret_key:
     session_model = fyersModel.SessionModel(client_id=client_id, secret_key=secret_key, redirect_uri=redirect_uri, response_type="code", grant_type="authorization_code")
@@ -443,8 +415,10 @@ if st.sidebar.button("🚀 Generate All Live Data (IV + GEX + OI)", use_containe
 
 st.sidebar.markdown("---")
 st.sidebar.header("⏱️ OI Session Comparison")
-if st.sidebar.button("📸 Set Current Data as Morning Anchor"): st.session_state.set_anchor_flag = True
-else: st.session_state.set_anchor_flag = False
+if st.sidebar.button("📸 Set Current Data as Morning Anchor"): 
+    st.session_state.set_anchor_flag = True
+else: 
+    st.session_state.set_anchor_flag = False
     
 if st.session_state.morning_anchor is not None:
     st.sidebar.success("Morning anchor saved! Comparison active.")
@@ -455,4 +429,134 @@ if st.session_state.morning_anchor is not None:
         st.rerun()
 
 
-#
+# ==============================================================================
+# 6. MAIN DASHBOARD EXECUTION
+# ==============================================================================
+if st.session_state.data_generated:
+    if not active_oi_token:
+        st.warning("Please log in first in the sidebar.")
+    else:
+        with st.spinner("Fetching live option chain data from FYERS (60s Cache Active)..."):
+            df_iv, gex_df, spot = fetch_fyers_iv_surface(client_id, st.session_state.access_token, symbol)
+            
+            if st.session_state.fetch_now or st.session_state.live_df is None:
+                st.session_state.live_df = fetch_fyers_oc(active_oi_client_id, active_oi_token)
+                st.session_state.fetch_now = False
+
+        if not df_iv.empty:
+            display_iv_metrics(df_iv, spot)
+            
+            tab1, tab2, tab3 = st.tabs([
+                "📈 Volatility Skew (Original)", 
+                "⚡ Live Dealer GEX Levels", 
+                "🖥️ Live Order Flow Terminal"
+            ])
+            
+            with tab1:
+                st.success(f"Surface generated for {len(df_iv)} data points.")
+                plot_iv_skew(df_iv, spot)
+                
+            with tab2:
+                display_gex_dashboard(gex_df, spot)
+                
+            # --- NEW SPLIT-SCREEN TAB 3 LOGIC ---
+            with tab3:
+                df = st.session_state.live_df
+                candles_df = fetch_nifty_intraday_candles(client_id, st.session_state.access_token, symbol)
+
+                if df is not None and not df.empty:
+                    if st.session_state.set_anchor_flag:
+                        st.session_state.morning_anchor = df.copy()
+                        df.to_csv("anchor_data.csv", index=False)
+                        with open("anchor_date.txt", "w") as f:
+                            f.write(datetime.now().strftime("%Y-%m-%d"))
+                        st.session_state.set_anchor_flag = False
+                        st.rerun()
+
+                    v_ltp = df[(df['CE_LTP'] > 0) & (df['PE_LTP'] > 0)].copy()
+                    if not v_ltp.empty:
+                        v_ltp['DIFF'] = (v_ltp['CE_LTP'] - v_ltp['PE_LTP']).abs()
+                        atm_r = v_ltp.loc[v_ltp['DIFF'].idxmin()]
+                        atm_strike = int(atm_r['STRIKE'])
+                        
+                        implied_fwd = round(atm_strike + (atm_r['CE_LTP'] - atm_r['PE_LTP']), 2)
+                        straddle_prem = round(atm_r['CE_LTP'] + atm_r['PE_LTP'], 2)
+                        
+                        df_300 = df[(df['STRIKE'] >= atm_strike - 300) & (df['STRIKE'] <= atm_strike + 300)].copy()
+                        board = df_300.copy()
+                        board['NET_FLOW'] = board['PE_CHG_OI'] - board['CE_CHG_OI']
+                        
+                        # --- SPLIT THE SCREEN [70% Chart | 30% OI Boards] ---
+                        col_chart, col_data = st.columns([7, 3])
+                        
+                        with col_chart:
+                            st.subheader(f"📊 {symbol} Live Terminal (1-Min)")
+                            # Mini metrics header for the chart
+                            m1, m2, m3 = st.columns(3)
+                            m1.metric("ATM Strike (Implied)", atm_strike)
+                            m2.metric("Implied Forward", implied_fwd)
+                            m3.metric("Straddle Premium", f"₹ {straddle_prem}")
+                            
+                            if not candles_df.empty:
+                                r_val = 0.07
+                                gex_sub = gex_df[gex_df['Expiry'] == list(gex_df['Expiry'].unique())[0]].copy()
+                                gex_sub['call_gamma'] = bs_gamma(spot, gex_sub['Strike'], gex_sub['T'], r_val, gex_sub['ce_iv'])
+                                gex_sub['put_gamma'] = bs_gamma(spot, gex_sub['Strike'], gex_sub['T'], r_val, gex_sub['pe_iv'])
+                                spot_factor = (spot ** 2) * 0.01 / 1e7
+                                gex_sub['net_gex'] = (gex_sub['call_gamma'] * gex_sub['ce_oi'] * spot_factor) + (-1.0 * gex_sub['put_gamma'] * gex_sub['pe_oi'] * spot_factor)
+                                
+                                strike_gex = gex_sub.groupby('Strike', as_index=False)['net_gex'].sum().reset_index(drop=True)
+                                
+                                max_pos_row = strike_gex.loc[strike_gex['net_gex'].idxmax()]
+                                min_neg_row = strike_gex.loc[strike_gex['net_gex'].idxmin()]
+                                call_wall = int(max_pos_row['Strike']) if max_pos_row['net_gex'] > 0 else None
+                                put_wall = int(min_neg_row['Strike']) if min_neg_row['net_gex'] < 0 else None
+                                gamma_flip = find_gamma_flip(gex_sub, spot, r_val, use_chgoi=False)
+
+                                chartOptions = {
+                                    "layout": {"textColor": 'white', "background": {'type': 'solid', 'color': '#111111'}},
+                                    "timeScale": {"timeVisible": True},
+                                    "crosshair": {"mode": 0}
+                                }
+                                
+                                price_lines = []
+                                if call_wall: price_lines.append({"price": call_wall, "color": '#FF5252', "lineWidth": 2, "lineStyle": 2, "title": 'Call Wall'})
+                                if put_wall: price_lines.append({"price": put_wall, "color": '#00E676', "lineWidth": 2, "lineStyle": 2, "title": 'Put Wall'})
+                                if gamma_flip: price_lines.append({"price": gamma_flip, "color": '#00E5FF', "lineWidth": 2, "lineStyle": 1, "title": 'Gamma Flip'})
+
+                                seriesCandlestickChart = [{
+                                    "type": 'Candlestick',
+                                    "data": candles_df.to_dict('records'),
+                                    "options": {
+                                        "upColor": '#26a69a', "downColor": '#ef5350', "borderVisible": False,
+                                        "wickUpColor": '#26a69a', "wickDownColor": '#ef5350',
+                                        "priceLines": price_lines
+                                    }
+                                }]
+                                renderLightweightCharts([{"chart": chartOptions, "series": seriesCandlestickChart}], 'terminal')
+                            else:
+                                st.warning("No intraday candle data available.")
+                        
+                        with col_data:
+                            st.subheader("⚔️ Tug-of-War")
+                            fig1 = go.Figure()
+                            fig1.add_trace(go.Bar(y=df_300['STRIKE'], x=-df_300['CE_OI'], orientation='h', marker_color='#ef4444', text=[f"<b>{oi:.1f}L</b>" for oi in df_300['CE_OI']], textposition='inside'))
+                            fig1.add_trace(go.Bar(y=df_300['STRIKE'], x=df_300['PE_OI'], orientation='h', marker_color='#22c55e', text=[f"<b>{oi:.1f}L</b>" for oi in df_300['PE_OI']], textposition='inside'))
+                            fig1.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
+                            fig1.update_layout(barmode='overlay', height=350, margin=dict(l=0, r=0, t=30, b=0), template="plotly_dark", showlegend=False)
+                            st.plotly_chart(fig1, use_container_width=True)
+
+                            st.subheader("📋 Fresh Flow")
+                            word_labels = [f"<b>{r['NET_FLOW']:+.1f}L</b>" for _, r in board.iterrows()]
+                            bar_colors = ['#22c55e' if v >= 0 else '#ef4444' for v in board['NET_FLOW']]
+                            fig2 = go.Figure()
+                            fig2.add_trace(go.Bar(y=board['STRIKE'], x=board['NET_FLOW'], orientation='h', marker_color=bar_colors, text=word_labels, textposition='outside'))
+                            fig2.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
+                            fig2.update_layout(height=350, margin=dict(l=0, r=0, t=30, b=0), template="plotly_dark")
+                            st.plotly_chart(fig2, use_container_width=True)
+                else:
+                    st.warning("No OI Radar data available.")
+        else:
+            st.warning("⚠️ No valid data to plot! The market is closed or FYERS is reporting '0' for all IVs.")
+else:
+    st.info("👈 Connect to FYERS in the sidebar and click **'🚀 Generate All Live Data (IV + GEX + OI)'**.")

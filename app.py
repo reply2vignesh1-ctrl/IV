@@ -8,7 +8,6 @@ from datetime import datetime
 import json
 import os
 from fyers_apiv3 import fyersModel
-from streamlit_lightweight_charts import renderLightweightCharts
 
 # ==============================================================================
 # 0. PAGE CONFIGURATION & SESSION STATE INITIALIZATION
@@ -60,7 +59,7 @@ def save_persisted_state(morning_skew, prev_skew):
 
 
 # ==============================================================================
-# 2. DATA FETCHERS (IV, GEX, OI, & CANDLES)
+# 2. DATA FETCHERS (IV SURFACE + GEX FETCHER & OI RADAR FETCHER)
 # ==============================================================================
 @st.cache_data(ttl=60)
 def fetch_fyers_iv_surface(client_id, access_token, symbol="NSE:NIFTY50-INDEX", strikecount=50):
@@ -163,22 +162,6 @@ def fetch_fyers_oc(client_id, access_token):
         st.error(f"Fyers Option Chain Error: {e}")
         return None
 
-@st.cache_data(ttl=60)
-def fetch_nifty_intraday_candles(client_id, access_token, symbol="NSE:NIFTY50-INDEX"):
-    fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    req_data = {"symbol": symbol, "resolution": "1", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "0"}
-    try:
-        resp = fyers.history(data=req_data)
-        if resp.get('s') == 'ok' and 'candles' in resp:
-            df = pd.DataFrame(resp['candles'], columns=['time', 'open', 'high', 'low', 'close', 'volume'])
-            # Convert Fyers UTC epoch to IST
-            df['time'] = df['time'] + 19800 
-            return df[['time', 'open', 'high', 'low', 'close']]
-    except Exception as e:
-        st.error(f"Candle Fetch Error: {e}")
-    return pd.DataFrame()
-
 
 # ==============================================================================
 # 3. IV SKEW & HUD METRICS FUNCTIONS
@@ -241,7 +224,7 @@ def display_iv_metrics(df, spot):
 
 
 # ==============================================================================
-# 4. LIVE DEALER GEX ENGINE & CHART
+# 4. LIVE DEALER GEX ENGINE & CHART (UPDATED NET GEX WALLS)
 # ==============================================================================
 def bs_gamma(S, K, T, r, sigma_pct):
     T_safe = np.maximum(T, 1 / (365.0 * 24.0))
@@ -312,8 +295,10 @@ def display_gex_dashboard(gex_df, spot):
         st.warning("No strikes within +/- 800 points of Spot.")
         return
 
+    # UPDATED TRUE WALL LOGIC (Highest Positive & Lowest Negative NET GEX)
     max_pos_row = strike_gex.loc[strike_gex['net_gex'].idxmax()]
     min_neg_row = strike_gex.loc[strike_gex['net_gex'].idxmin()]
+    
     call_wall = int(max_pos_row['Strike']) if max_pos_row['net_gex'] > 0 else None
     put_wall = int(min_neg_row['Strike']) if min_neg_row['net_gex'] < 0 else None
     total_net_gex = strike_gex['net_gex'].sum()
@@ -430,7 +415,7 @@ if st.session_state.morning_anchor is not None:
 
 
 # ==============================================================================
-# 6. MAIN DASHBOARD EXECUTION
+# 6. MAIN DASHBOARD EXECUTION (3 TABS: IV SKEW | LIVE GEX | OI RADAR)
 # ==============================================================================
 if st.session_state.data_generated:
     if not active_oi_token:
@@ -449,7 +434,7 @@ if st.session_state.data_generated:
             tab1, tab2, tab3 = st.tabs([
                 "📈 Volatility Skew (Original)", 
                 "⚡ Live Dealer GEX Levels", 
-                "🖥️ Live Order Flow Terminal"
+                "🎯 Live NIFTY OI Radar"
             ])
             
             with tab1:
@@ -459,12 +444,12 @@ if st.session_state.data_generated:
             with tab2:
                 display_gex_dashboard(gex_df, spot)
                 
-            # --- NEW SPLIT-SCREEN TAB 3 LOGIC ---
             with tab3:
                 df = st.session_state.live_df
-                candles_df = fetch_nifty_intraday_candles(client_id, st.session_state.access_token, symbol)
 
                 if df is not None and not df.empty:
+                    st.success("Dashboard updated. Displaying latest fetched data.")
+
                     if st.session_state.set_anchor_flag:
                         st.session_state.morning_anchor = df.copy()
                         df.to_csv("anchor_data.csv", index=False)
@@ -474,86 +459,131 @@ if st.session_state.data_generated:
                         st.rerun()
 
                     v_ltp = df[(df['CE_LTP'] > 0) & (df['PE_LTP'] > 0)].copy()
-                    if not v_ltp.empty:
+                    
+                    if v_ltp.empty:
+                        st.warning("No active premium data found.")
+                    else:
                         v_ltp['DIFF'] = (v_ltp['CE_LTP'] - v_ltp['PE_LTP']).abs()
                         atm_r = v_ltp.loc[v_ltp['DIFF'].idxmin()]
                         atm_strike = int(atm_r['STRIKE'])
                         
                         implied_fwd = round(atm_strike + (atm_r['CE_LTP'] - atm_r['PE_LTP']), 2)
                         straddle_prem = round(atm_r['CE_LTP'] + atm_r['PE_LTP'], 2)
-                        
+
+                        pcr_overall = df['PE_OI'].sum() / df['CE_OI'].sum() if df['CE_OI'].sum() > 0 else 0
                         df_300 = df[(df['STRIKE'] >= atm_strike - 300) & (df['STRIKE'] <= atm_strike + 300)].copy()
+                        pcr_300 = df_300['PE_OI'].sum() / df_300['CE_OI'].sum() if df_300['CE_OI'].sum() > 0 else 0
+                        
+                        pe_rupee = (df['PE_OI'] * df['PE_LTP']).sum()
+                        ce_rupee = (df['CE_OI'] * df['CE_LTP']).sum()
+                        pcr_rupee = pe_rupee / ce_rupee if ce_rupee > 0 else 0
+
+                        st.subheader("📊 Key Market Levels & PCR")
+                        c1, c2, c3, c4 = st.columns(4)
+                        c1.metric("ATM Strike (Implied)", atm_strike)
+                        c2.metric("Implied Forward", implied_fwd)
+                        c3.metric("Straddle Premium", f"₹ {straddle_prem}")
+                        c4.metric("PCR (Overall)", round(pcr_overall, 2))
+                        
+                        c5, c6, c7, c8 = st.columns(4)
+                        c5.metric("PCR (± 300 Pts)", round(pcr_300, 2))
+                        c6.metric("PCR (Rupee Wtd)", round(pcr_rupee, 2))
+                        c7.metric("Macro Call Ceiling", int(df.loc[df['CE_OI'].idxmax(), 'STRIKE']))
+                        c8.metric("Macro Put Floor", int(df.loc[df['PE_OI'].idxmax(), 'STRIKE']))
+
+                        st.subheader("⚔️ Tug-of-War OI Radar (±300 Pts)")
+                        fig1 = go.Figure()
+                        fig1.add_trace(go.Bar(
+                            y=df_300['STRIKE'], x=-df_300['CE_OI'],
+                            orientation='h', name='🔴 Call OI', marker_color='#ef4444',
+                            text=[f"<b>{oi:.2f}L</b>" for oi in df_300['CE_OI']], textposition='outside'
+                        ))
+                        fig1.add_trace(go.Bar(
+                            y=df_300['STRIKE'], x=df_300['PE_OI'],
+                            orientation='h', name='🟢 Put OI', marker_color='#22c55e',
+                            text=[f"<b>{oi:.2f}L</b>" for oi in df_300['PE_OI']], textposition='outside'
+                        ))
+                        fig1.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
+                        fig1.add_vline(x=0, line_width=2, line_color="#ffffff")
+                        max_side1 = max(df_300['CE_OI'].max(), df_300['PE_OI'].max()) * 1.45 if not df_300.empty else 1
+                        fig1.update_layout(barmode='overlay', height=600, template="plotly_dark", xaxis=dict(range=[-max_side1, max_side1], title="Calls ◄ | ► Puts"))
+                        st.plotly_chart(fig1, use_container_width=True)
+
+                        st.subheader("📋 Today's Change in OI (Action Board)")
                         board = df_300.copy()
                         board['NET_FLOW'] = board['PE_CHG_OI'] - board['CE_CHG_OI']
                         
-                        # --- SPLIT THE SCREEN [70% Chart | 30% OI Boards] ---
-                        col_chart, col_data = st.columns([7, 3])
+                        word_labels = []
+                        for _, r in board.iterrows():
+                            net = r['NET_FLOW']
+                            if net >= 0.35: action = "🟢 STRONG PUT FLOOR"
+                            elif net >= 0.12: action = "🟢 Mild Put Support"
+                            elif net <= -0.35: action = "🔴 HEAVY CALL CEILING"
+                            elif net <= -0.12: action = "🔴 Mild Call Resist"
+                            else: action = "⚪ Balanced Flow"
+                            word_labels.append(f"<b>{net:+.2f}L</b> → {action}")
+
+                        bar_colors = ['#22c55e' if v >= 0 else '#ef4444' for v in board['NET_FLOW']]
+                        fig2 = go.Figure()
+                        fig2.add_trace(go.Bar(
+                            y=board['STRIKE'], x=board['NET_FLOW'], orientation='h',
+                            marker_color=bar_colors, text=word_labels, textposition='outside'
+                        ))
+                        fig2.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
+                        max_x2 = max(board['NET_FLOW'].abs().max(), 0.2) * 2.35 if not board.empty else 1
+                        fig2.update_layout(height=600, template="plotly_dark", xaxis=dict(range=[-max_x2, max_x2], title="Bearish Flow ◄ | ► Bullish Flow"))
+                        st.plotly_chart(fig2, use_container_width=True)
                         
-                        with col_chart:
-                            st.subheader(f"📊 {symbol} Live Terminal (1-Min)")
-                            # Mini metrics header for the chart
-                            m1, m2, m3 = st.columns(3)
-                            m1.metric("ATM Strike (Implied)", atm_strike)
-                            m2.metric("Implied Forward", implied_fwd)
-                            m3.metric("Straddle Premium", f"₹ {straddle_prem}")
+                        if st.session_state.morning_anchor is not None:
+                            st.markdown("---")
+                            st.subheader("⏱️ Session Comparison (Anchor vs Live)")
                             
-                            if not candles_df.empty:
-                                r_val = 0.07
-                                gex_sub = gex_df[gex_df['Expiry'] == list(gex_df['Expiry'].unique())[0]].copy()
-                                gex_sub['call_gamma'] = bs_gamma(spot, gex_sub['Strike'], gex_sub['T'], r_val, gex_sub['ce_iv'])
-                                gex_sub['put_gamma'] = bs_gamma(spot, gex_sub['Strike'], gex_sub['T'], r_val, gex_sub['pe_iv'])
-                                spot_factor = (spot ** 2) * 0.01 / 1e7
-                                gex_sub['net_gex'] = (gex_sub['call_gamma'] * gex_sub['ce_oi'] * spot_factor) + (-1.0 * gex_sub['put_gamma'] * gex_sub['pe_oi'] * spot_factor)
-                                
-                                strike_gex = gex_sub.groupby('Strike', as_index=False)['net_gex'].sum().reset_index(drop=True)
-                                
-                                max_pos_row = strike_gex.loc[strike_gex['net_gex'].idxmax()]
-                                min_neg_row = strike_gex.loc[strike_gex['net_gex'].idxmin()]
-                                call_wall = int(max_pos_row['Strike']) if max_pos_row['net_gex'] > 0 else None
-                                put_wall = int(min_neg_row['Strike']) if min_neg_row['net_gex'] < 0 else None
-                                gamma_flip = find_gamma_flip(gex_sub, spot, r_val, use_chgoi=False)
+                            df_am = st.session_state.morning_anchor
+                            merged = pd.merge(
+                                df_am[['STRIKE', 'CE_OI', 'PE_OI']], df[['STRIKE', 'CE_OI', 'PE_OI']],
+                                on='STRIKE', suffixes=('_AM', '_PM')
+                            )
+                            merged['CE_DELTA'] = merged['CE_OI_PM'] - merged['CE_OI_AM']
+                            merged['PE_DELTA'] = merged['PE_OI_PM'] - merged['PE_OI_AM']
+                            merged['NET_DELTA'] = merged['PE_DELTA'] - merged['CE_DELTA']
+                            
+                            m_view = merged[(merged['STRIKE'] >= atm_strike - 300) & (merged['STRIKE'] <= atm_strike + 300)]
+                            
+                            labels = []
+                            for _, r in m_view.iterrows():
+                                net_d = r['NET_DELTA']
+                                if net_d >= 0.10: text = "Net Put Built"
+                                elif net_d <= -0.10: text = "Net Call Built"
+                                else: text = "Minimal Change"
+                                labels.append(f"<b>{net_d:+.2f}L</b> → {text}")
 
-                                chartOptions = {
-                                    "layout": {"textColor": 'white', "background": {'type': 'solid', 'color': '#111111'}},
-                                    "timeScale": {"timeVisible": True},
-                                    "crosshair": {"mode": 0}
-                                }
-                                
-                                price_lines = []
-                                if call_wall: price_lines.append({"price": call_wall, "color": '#FF5252', "lineWidth": 2, "lineStyle": 2, "title": 'Call Wall'})
-                                if put_wall: price_lines.append({"price": put_wall, "color": '#00E676', "lineWidth": 2, "lineStyle": 2, "title": 'Put Wall'})
-                                if gamma_flip: price_lines.append({"price": gamma_flip, "color": '#00E5FF', "lineWidth": 2, "lineStyle": 1, "title": 'Gamma Flip'})
+                            colors3 = ['#22c55e' if v >= 0 else '#ef4444' for v in m_view['NET_DELTA']]
+                            fig3 = go.Figure()
+                            fig3.add_trace(go.Bar(
+                                y=m_view['STRIKE'], x=m_view['NET_DELTA'], orientation='h',
+                                marker_color=colors3, text=labels, textposition='outside'
+                            ))
+                            fig3.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
+                            max_x3 = max(m_view['NET_DELTA'].abs().max(), 0.15) * 2.10 if not m_view.empty else 1
+                            fig3.update_layout(height=600, template="plotly_dark", xaxis=dict(range=[-max_x3, max_x3], title="Net Call Add ◄ | ► Net Put Add"))
+                            st.plotly_chart(fig3, use_container_width=True)
 
-                                seriesCandlestickChart = [{
-                                    "type": 'Candlestick',
-                                    "data": candles_df.to_dict('records'),
-                                    "options": {
-                                        "upColor": '#26a69a', "downColor": '#ef5350', "borderVisible": False,
-                                        "wickUpColor": '#26a69a', "wickDownColor": '#ef5350',
-                                        "priceLines": price_lines
-                                    }
-                                }]
-                                renderLightweightCharts([{"chart": chartOptions, "series": seriesCandlestickChart}], 'terminal')
-                            else:
-                                st.warning("No intraday candle data available.")
+                        st.markdown("---")
+                        st.subheader("📈 Implied Volatility (IV) Skew")
+                        iv_data = df_300[(df_300['CE_IV'] > 0) & (df_300['PE_IV'] > 0)]
                         
-                        with col_data:
-                            st.subheader("⚔️ Tug-of-War")
-                            fig1 = go.Figure()
-                            fig1.add_trace(go.Bar(y=df_300['STRIKE'], x=-df_300['CE_OI'], orientation='h', marker_color='#ef4444', text=[f"<b>{oi:.1f}L</b>" for oi in df_300['CE_OI']], textposition='inside'))
-                            fig1.add_trace(go.Bar(y=df_300['STRIKE'], x=df_300['PE_OI'], orientation='h', marker_color='#22c55e', text=[f"<b>{oi:.1f}L</b>" for oi in df_300['PE_OI']], textposition='inside'))
-                            fig1.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
-                            fig1.update_layout(barmode='overlay', height=350, margin=dict(l=0, r=0, t=30, b=0), template="plotly_dark", showlegend=False)
-                            st.plotly_chart(fig1, use_container_width=True)
-
-                            st.subheader("📋 Fresh Flow")
-                            word_labels = [f"<b>{r['NET_FLOW']:+.1f}L</b>" for _, r in board.iterrows()]
-                            bar_colors = ['#22c55e' if v >= 0 else '#ef4444' for v in board['NET_FLOW']]
-                            fig2 = go.Figure()
-                            fig2.add_trace(go.Bar(y=board['STRIKE'], x=board['NET_FLOW'], orientation='h', marker_color=bar_colors, text=word_labels, textposition='outside'))
-                            fig2.add_hline(y=atm_strike, line_dash="dash", line_color="#facc15")
-                            fig2.update_layout(height=350, margin=dict(l=0, r=0, t=30, b=0), template="plotly_dark")
-                            st.plotly_chart(fig2, use_container_width=True)
+                        fig4 = go.Figure()
+                        fig4.add_trace(go.Scatter(
+                            x=iv_data['STRIKE'], y=iv_data['CE_IV'], 
+                            mode='lines+markers', name='Call IV', line=dict(color='#ef4444', width=2)
+                        ))
+                        fig4.add_trace(go.Scatter(
+                            x=iv_data['STRIKE'], y=iv_data['PE_IV'], 
+                            mode='lines+markers', name='Put IV', line=dict(color='#22c55e', width=2)
+                        ))
+                        fig4.add_vline(x=atm_strike, line_dash="dash", line_color="#facc15", annotation_text="ATM")
+                        fig4.update_layout(height=400, template="plotly_dark", xaxis_title="Strike Price", yaxis_title="Implied Volatility (%)", hovermode="x unified")
+                        st.plotly_chart(fig4, use_container_width=True)
                 else:
                     st.warning("No OI Radar data available.")
         else:
